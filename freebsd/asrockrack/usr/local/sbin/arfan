@@ -1,0 +1,212 @@
+#!/bin/sh
+#
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Copyright (c) 2026, Greg Becker
+#
+# arfan -- run an ASRock Rack board's card fans from the temperatures of the NVIDIA
+# (Mellanox) ConnectX cards they cool: the hottest optical module on any mce(4) port and
+# the hottest ConnectX chip.  The BMC can't see either; it runs the fans from the CPU and
+# board sensors only.
+#
+#   arfan [options]
+#   arfan -h
+#   -1            one pass, then exit
+#   -A ambientC   intake below which a stop restores the BMC's mode (25 C, 77 F)
+#   -C chiphighC  ConnectX chip high mark (90 C, 194 F)
+#   -c chiplowC   ConnectX chip low mark (70 C, 158 F)
+#   -f fans       fan numbers to run (4,5); the rest stay with the BMC
+#   -H hystC      hysteresis when slowing down (1 C)
+#   -h            print this list
+#   -I sensor     the BMC sensor that -A reads (TEMP_SYS_INLET)
+#   -i secs       seconds between passes (30)
+#   -L highC      module high mark (47 C, 117 F)
+#   -l lowC       module low mark (40 C, 104 F)
+#   -M max%       highest duty, at or above the high marks (100)
+#   -m min%       lowest duty, at or below the low marks (50)
+#   -n            dry run: print readings and duty, change nothing
+#   -S stop%      duty left at stop when not restoring the BMC's settings (100)
+#
+# Options go in arfan_flags in rc.conf, e.g. "-l 33 -L 40" to hold the modules near 95 F
+# while the incoming air is cool enough to allow it.
+#
+# The duty rises in a straight line from min% at a low mark to max% at its high mark,
+# for the hottest module and for the hottest chip; the higher of the two wins.  It goes
+# up at once, comes down at most 5 points per pass, and ignores changes under 3 points.
+# Coming down, it judges by the readings plus hystC, so a part hovering on a boundary
+# doesn't flip the fans back and forth: they slow only once it has cooled hystC below
+# where they sped up.  With no reading at all (modules out, driver gone) it runs max%.
+#
+# The raw commands are the ones ASRock Rack gives for its AST2600 BMCs: 0x3a 0xd0 0x11
+# sets each fan's mode (0 = the BMC's own control, 2 = manual) and 0x3a 0xd0 0x0e the
+# manual duty.  The BMC takes one duty for every fan in manual mode (16 equal bytes; it
+# refuses mixed values), so only the fans given with -f go in manual mode.  Both are
+# written every pass, not just on a change: after a power cut, a BMC read back manual
+# mode and the duty but ran the fans on its own curve until they were written again.
+# At start arfan saves the BMC's fan modes and duty in /var/db/arfan.bmc, unless that
+# file is there already (after a crash, they would still be the ones arfan set).
+# Stopping it (TERM, INT or HUP) puts them back while the intake air is under ambientC,
+# and otherwise leaves its fans at stop% and keeps the file for the next stop.  Stop
+# arfan before setting fans by hand.  Changes are logged to syslog (tag arfan).
+# Needs root, and ipmitool (sysutils/ipmitool).  Tested on a B650D4U-2L2T (BMC 9.05)
+# with a ConnectX-5 Ex.
+
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
+IPMI=/usr/local/bin/ipmitool
+fans=4,5 interval=30 min=50 max=100 low=40 high=47 clow=70 chigh=90 hyst=1 stopduty=100
+ambient=25 sensor=TEMP_SYS_INLET SAVE=/var/db/arfan.bmc
+dry= once=
+
+usage()
+{
+	# the usage and option list from the comment at the top of this file
+	awk '/^#   arfan \[/ {p = 1} p && /^#$/ {exit} p {sub(/^#   /, ""); print}' "$0"
+	exit ${1:-2}
+}
+
+while getopts :1A:C:c:f:H:hI:i:L:l:M:m:nS: o; do
+	case $o in
+	1) once=1 ;;
+	A) ambient=$OPTARG ;;
+	C) chigh=$OPTARG ;;
+	c) clow=$OPTARG ;;
+	f) fans=$OPTARG ;;
+	H) hyst=$OPTARG ;;
+	h) usage 0 ;;
+	I) sensor=$OPTARG ;;
+	i) interval=$OPTARG ;;
+	L) high=$OPTARG ;;
+	l) low=$OPTARG ;;
+	M) max=$OPTARG ;;
+	m) min=$OPTARG ;;
+	n) dry=1 ;;
+	S) stopduty=$OPTARG ;;
+	*) usage >&2 ;;
+	esac
+done
+for v in "$interval" "$min" "$max" "$low" "$high" "$clow" "$chigh" "$hyst" "$stopduty" "$ambient"; do
+	case $v in ''|*[!0-9]*) usage >&2 ;; esac
+done
+[ "$interval" -ge 5 ] && [ "$min" -ge 30 ] && [ "$max" -le 100 ] && [ "$min" -le "$max" ] &&
+    [ "$low" -lt "$high" ] && [ "$clow" -lt "$chigh" ] && [ "$hyst" -le 5 ] &&
+    [ "$stopduty" -ge 30 ] && [ "$stopduty" -le 100 ] || usage >&2
+case $fans in ''|*[!0-9,]*|,*|*,|*,,*) usage >&2 ;; esac
+for f in $(echo $fans | tr , ' '); do
+	[ "$f" -ge 1 ] && [ "$f" -le 16 ] || usage >&2
+done
+label="FAN$(echo $fans | sed 's|,|/|g')"
+[ -n "$dry" ] || [ "$(id -u)" -eq 0 ] || { echo "arfan: needs root" >&2; exit 1; }
+
+# The 16 mode bytes: 2 (manual) for our fans, 0 (the BMC's) for the rest.
+modes=$(i=1; while [ $i -le 16 ]; do
+	case ",$fans," in *,$i,*) printf ' 0x02' ;; *) printf ' 0x00' ;; esac
+	i=$((i + 1))
+done)
+repeat() { i=0; s=; while [ $i -lt $2 ]; do s="$s $1"; i=$((i + 1)); done; echo $s; }
+setmodes() { $IPMI raw 0x3a 0xd0 0x11 $modes >/dev/null; }
+setduty() { $IPMI raw 0x3a 0xd0 0x0e $(repeat $(printf '0x%02x' $1) 16) >/dev/null; }
+hex() { for b; do printf ' 0x%s' $b; done; }
+# The intake air, in whole C, from the BMC sensor -I names; nothing when there's no reading.
+intake() { $IPMI sdr get "$sensor" 2>/dev/null | awk -F: '/Sensor Reading/ {split($2, a, " "); if (a[1] ~ /^-?[0-9.]+$/) printf "%d", a[1]}'; }
+say() { if [ -n "$dry" ]; then echo "$(date +%T) $*"; else logger -t arfan -- "$*"; fi; }
+cf() { [ "$1" = - ] && echo "-" || echo "$1" | awk '{printf "%.1f C (%.0f F)", $1, $1 * 9 / 5 + 32}'; }
+plus() { [ "$1" = - ] && echo - || echo "$1" | awk -v h=$hyst '{printf "%.1f", $1 + h}'; }
+max() { echo "$1 $2" | awk '{print ($1 == "-" || $2 + 0 > $1 + 0) ? $2 : $1}'; }
+
+# The hottest module and the hottest chip, in C; "-" when there's no reading.
+readings()
+{
+	local i n t m c
+
+	m=- c=-
+	for i in $(ifconfig -l); do
+		case $i in mce*) ;; *) continue ;; esac
+		t=$(ifconfig -v $i 2>/dev/null | awk '/module temperature:/ {print $3; exit}')
+		[ -n "$t" ] && m=$(max "$m" "$t")
+	done
+	for n in $(sysctl -N dev.mce 2>/dev/null | sed -nE 's/^dev\.mce\.([0-9]+)\.hw_temperature$/\1/p'); do
+		t=$(sysctl -n dev.mce.$n.hw_temperature 2>/dev/null) &&
+		    [ -n "$t" ] && c=$(max "$c" "$(echo $t | awk '{printf "%.1f", $1 / 1000}')")
+	done
+	echo "$m $c"
+}
+
+# The duty the readings call for.
+target()
+{
+	echo "$1 $2" | awk -v mn=$min -v mx=$max -v l=$low -v h=$high -v cl=$clow -v ch=$chigh '
+	    function lin(t, a, b) { return t <= a ? mn : t >= b ? mx : mn + (mx - mn) * (t - a) / (b - a) }
+	    { if ($1 == "-" && $2 == "-") { print mx; exit }
+	      d = mn
+	      if ($1 != "-") d = lin($1, l, h)
+	      if ($2 != "-") { e = lin($2, cl, ch); if (e > d) d = e }
+	      d = int(d + 0.999); print (d > mx ? mx : d) }'
+}
+
+cur= failed= sp=
+stop()
+{
+	local a om od
+
+	[ -n "$sp" ] && kill $sp 2>/dev/null	# the pending sleep, so daemon(8) sees us go
+	if [ -z "$dry" ]; then
+		a=$(intake) om= od=
+		[ -s $SAVE ] && { read om; read od; } < $SAVE
+		if [ -n "$a" ] && [ "$a" -lt "$ambient" ] && [ -n "$om" ] && [ -n "$od" ] &&
+		    $IPMI raw 0x3a 0xd0 0x0e $(hex $od) >/dev/null 2>&1 &&
+		    $IPMI raw 0x3a 0xd0 0x11 $(hex $om) >/dev/null 2>&1; then
+			rm -f $SAVE
+			say "stopped; intake $(cf $a), so the BMC's own fan settings are back"
+		else
+			setduty $stopduty
+			say "stopped; intake $(cf ${a:--}), so $label left at ${stopduty}%" \
+			    "instead of the BMC's settings ($([ -n "$om" ] && echo saved || echo not saved))"
+		fi
+	fi
+	exit 0
+}
+trap stop TERM INT HUP
+
+# The BMC's own fan modes and duty, for stop to put back.
+if [ -z "$dry" ] && [ ! -s $SAVE ]; then
+	om=$($IPMI raw 0x3a 0xd0 0x12 2>/dev/null) od=$($IPMI raw 0x3a 0xd0 0x0f 2>/dev/null)
+	[ -n "$om" ] && [ -n "$od" ] && printf '%s\n%s\n' "$(echo $om)" "$(echo $od)" > $SAVE &&
+	    say "saved the BMC's fan modes ($(echo $om)) and duty in $SAVE"
+fi
+
+say "started: $label ${min}% up to ${low} C on the hottest module (${clow} C on the chip)," \
+    "${max}% from ${high} C (${chigh} C), ${hyst} C hysteresis, every ${interval} s"
+while :; do
+	set -- $(readings)
+	t=$(target $1 $2)				# speeding up
+	td=$(target $(plus $1) $(plus $2))	# slowing down: readings + hyst
+	new=$cur
+	if [ -z "$cur" ]; then
+		new=$t
+	elif [ $t -ge $((cur + 3)) ]; then
+		new=$t
+	elif [ $td -le $((cur - 3)) ]; then
+		new=$((cur - 5))
+		[ $new -lt $td ] && new=$td
+	fi
+	if [ -n "$dry" ]; then
+		say "$label ${cur:-?}% -> ${new}% (target ${t}% up, ${td}% down; hottest module $(cf $1), chip $(cf $2))"
+		cur=$new
+	else
+		if setmodes && setduty $new; then
+			[ -n "$failed" ] && say "ipmitool works again"
+			failed=
+			[ "$new" != "$cur" ] &&
+			    say "$label ${cur:-?}% -> ${new}% (hottest module $(cf $1), chip $(cf $2))"
+			cur=$new
+		else
+			[ -z "$failed" ] && say "ipmitool failed setting $label to ${new}%; trying every pass"
+			failed=1
+		fi
+	fi
+	[ -n "$once" ] && exit 0
+	sleep $interval &
+	sp=$!
+	wait $sp
+	sp=
+done

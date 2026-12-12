@@ -1,0 +1,124 @@
+#!/bin/sh
+#
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Copyright (c) 2026, Greg Becker
+#
+# powercap -- hold the CPU at its lowest speed while the UPS runs on battery, so a busy
+# machine draws less and the battery lasts longer, and let powerd run as usual when mains
+# power is back.  It's meant for NUT's upsmon to run from its notify script on the ONBATT
+# and ONLINE events, as root through sudo; usr/local/etc/nut/notify.sh.sample and
+# usr/local/etc/sudoers.d/nut-powercap.sample in this tree show both.  It reads the UPS
+# status from NUT itself (upsc), so it doesn't matter which event ran it: on battery (OB)
+# it restarts powerd in min mode ("-a min -b min -n min" after its rc.conf flags, which
+# those override); on mains, or with no UPS reading at all, it restarts powerd as rc.conf
+# has it.
+#
+#   powercap [-n] [-t OB|OL] [-u ups]
+#   powercap -h
+#   -h          print this list
+#   -n          dry run: say what it sees and would do; change nothing
+#   -t status   test as if the UPS said OB (on battery) or OL (on mains)
+#   -u ups      the UPS, as upsc(8) names it (the only one on localhost)
+#
+# Options also come from powercap_flags in rc.conf, ahead of those on the command line,
+# since the notify script gives none; e.g. powercap_flags="-u myups@localhost".
+#
+# Both restarts go through /etc/rc.d/powerd the way service(8) runs it, so powerd starts
+# as it does at boot.  It changes nothing while powerd already runs the way the status
+# calls for, or isn't enabled, and it runs one at a time (lockf), so a short power blip
+# that fires both events can't leave the CPU slowed down.  With powerd in an adaptive
+# mode an idle CPU already sits at its lowest speed; this keeps it there under load too.
+# Changes are logged to syslog (tag powercap).  Needs root, NUT (sysutils/nut) and
+# powerd(8).  Tested with NUT 2.8.5 on a Xeon E5-1680 v4 (1200 to 3401 MHz), which still
+# took 9.4 Gbit/s of iperf at 1200 MHz.
+
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
+MIN="-a min -b min -n min" ups= dry= test=
+
+usage()
+{
+	# the usage and option list from the comment at the top of this file
+	awk '/^#   powercap \[/ {p = 1} p && /^#$/ {exit} p {sub(/^#   /, ""); print}' "$0"
+	exit ${1:-2}
+}
+
+opts()
+{
+	OPTIND=1
+	while getopts :hnt:u: o; do
+		case $o in
+		h) usage 0 ;;
+		n) dry=1 ;;
+		t) test=$OPTARG ;;
+		u) ups=$OPTARG ;;
+		*) usage >&2 ;;
+		esac
+	done
+}
+
+opts "$@"
+[ "$(id -u)" -eq 0 ] || { echo "powercap: needs root" >&2; exit 1; }
+if [ -z "$POWERCAP_LOCKED" ]; then
+	export POWERCAP_LOCKED=1
+	exec lockf -k -t 120 /var/run/powercap.lock "$0" "$@"
+fi
+set -f
+opts $(sysrc -n powercap_flags 2>/dev/null) "$@"	# rc.conf's, then the command line's
+set +f
+
+say() { if [ -n "$dry" ]; then echo "$*"; else logger -t powercap -- "$*"; fi; }
+service powerd enabled || { [ -n "$dry" ] && say "powerd isn't enabled; nothing to do"; exit 0; }
+
+if [ -z "$ups" ]; then
+	l=$(upsc -l localhost 2>/dev/null)
+	case $l in ''|*[!A-Za-z0-9_.-]*) ;; *) ups=$l@localhost ;; esac
+fi
+src=test status=$test
+if [ -z "$test" ]; then
+	src=ups.status status=
+	[ -n "$ups" ] && status=$(upsc "$ups" ups.status 2>/dev/null)
+fi
+case " $status " in
+*" OB "*) want=slow why="UPS on battery ($src $status)" ;;
+*" OL "*) want=normal why="UPS on mains ($src $status)" ;;
+*) want=normal why="no status from ${ups:-NUT (name the UPS with -u)}" ;;
+esac
+args=$(pgrep -lf '^/usr/sbin/powerd' | head -1)
+case "$args" in
+'') have=stopped ;;
+*" $MIN"*) have=slow ;;
+*) have=normal ;;
+esac
+if [ "$have" = "$want" ]; then
+	if [ -n "$dry" ]; then
+		if [ $have = slow ]; then
+			say "$why: the CPU is already at its lowest speed"
+		else
+			say "$why: powerd already runs as usual"
+		fi
+	fi
+	exit 0
+fi
+
+if [ $want = slow ]; then
+	[ -n "$dry" ] && { say "$why: CPU held at its lowest speed"; exit 0; }
+	# How service(8) runs an rc.d script, plus rc.subr's override of powerd_flags.
+	flags=$(sysrc -n powerd_flags 2>/dev/null)
+	cd /
+	if env -i -L -/daemon HOME=/ PATH=/sbin:/bin:/usr/sbin:/usr/bin flags="$flags $MIN" \
+	    /etc/rc.d/powerd restart >/dev/null 2>&1; then
+		say "$why: CPU held at its lowest speed"
+	else
+		service powerd start >/dev/null 2>&1
+		say "$why: powerd won't start in min mode, so it runs as rc.conf has it"
+	fi
+else
+	if [ $have = slow ]; then
+		say "$why: CPU speed back to normal"
+	else
+		say "$why: powerd started"
+	fi
+	[ -n "$dry" ] && exit 0
+	service powerd restart >/dev/null 2>&1
+fi

@@ -1,0 +1,72 @@
+#!/bin/sh
+#
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Copyright (c) 2026, Greg Becker
+#
+# PROVIDE: arfan
+# REQUIRE: FILESYSTEMS syslogd
+# KEYWORD: nojail shutdown
+#
+# Run an ASRock Rack board's card fans from the ConnectX cards' temperatures
+# (/usr/local/sbin/arfan, under daemon(8), which restarts it if it dies).  In rc.conf:
+#   arfan_enable="YES"
+#   arfan_flags=""	# e.g. "-f 4,5 -l 33 -L 40"; "arfan -h" lists the options
+# Stopping it puts back the BMC's own fan settings, or leaves its fans at 100% when
+# the intake air is 77 F or warmer (arfan -A and -S).
+
+. /etc/rc.subr
+
+name=arfan
+rcvar=arfan_enable
+desc="Run the card fans from the ConnectX cards' temperatures"
+
+load_rc_config $name
+: ${arfan_enable:="NO"}
+: ${arfan_flags:=""}
+
+pidfile=/var/run/arfan.pid
+start_cmd="arfan_start"
+stop_cmd="arfan_stop"
+status_cmd="arfan_status"
+extra_commands="status"
+
+arfan_running()
+{
+	[ -s $pidfile ] && kill -0 $(cat $pidfile) 2>/dev/null
+}
+
+arfan_start()
+{
+	if arfan_running; then
+		echo "arfan is already running as pid $(cat $pidfile)."
+		return 1
+	fi
+	echo "Starting arfan."
+	/usr/sbin/daemon -f -r -S -T arfan -P $pidfile /usr/local/sbin/arfan ${arfan_flags}
+}
+
+arfan_stop()
+{
+	if ! arfan_running; then
+		echo "arfan is not running."
+		return 1
+	fi
+	echo "Stopping arfan."
+	kill -TERM $(cat $pidfile)
+	# wait for daemon(8) to go, up to 40 s (arfan may be in its 30 s sleep)
+	n=0
+	while arfan_running && [ $n -lt 40 ]; do sleep 1; n=$((n + 1)); done
+}
+
+arfan_status()
+{
+	if arfan_running; then
+		echo "arfan is running as pid $(cat $pidfile)."
+	else
+		echo "arfan is not running."
+		return 1
+	fi
+}
+
+run_rc_command "$1"

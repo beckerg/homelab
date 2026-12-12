@@ -1,0 +1,73 @@
+#!/bin/sh
+#
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Copyright (c) 2026, Greg Becker
+#
+# PROVIDE: smfan
+# REQUIRE: FILESYSTEMS syslogd
+# KEYWORD: nojail shutdown
+#
+# Run a Supermicro X10 board's two fan zones from the add-in cards' and the CPUs'
+# temperatures (/usr/local/sbin/smfan, in Full mode, under daemon(8), which restarts
+# it if it dies).  In rc.conf:
+#   smfan_enable="YES"
+#   smfan_flags=""	# e.g. "-t 70 -T 90"; "smfan -h" lists the options
+# Stopping it puts back the BMC's own fan mode, or leaves every fan at 100% when the
+# intake air is 77 F or warmer (smfan -A).
+
+. /etc/rc.subr
+
+name=smfan
+rcvar=smfan_enable
+desc="Run the fan zones from the cards' and CPUs' temperatures"
+
+load_rc_config $name
+: ${smfan_enable:="NO"}
+: ${smfan_flags:=""}
+
+pidfile=/var/run/smfan.pid
+start_cmd="smfan_start"
+stop_cmd="smfan_stop"
+status_cmd="smfan_status"
+extra_commands="status"
+
+smfan_running()
+{
+	[ -s $pidfile ] && kill -0 $(cat $pidfile) 2>/dev/null
+}
+
+smfan_start()
+{
+	if smfan_running; then
+		echo "smfan is already running as pid $(cat $pidfile)."
+		return 1
+	fi
+	echo "Starting smfan."
+	/usr/sbin/daemon -f -r -S -T smfan -P $pidfile /usr/local/sbin/smfan ${smfan_flags}
+}
+
+smfan_stop()
+{
+	if ! smfan_running; then
+		echo "smfan is not running."
+		return 1
+	fi
+	echo "Stopping smfan."
+	kill -TERM $(cat $pidfile)
+	# wait for daemon(8) to go, up to 40 s (smfan may be in its 30 s sleep)
+	n=0
+	while smfan_running && [ $n -lt 40 ]; do sleep 1; n=$((n + 1)); done
+}
+
+smfan_status()
+{
+	if smfan_running; then
+		echo "smfan is running as pid $(cat $pidfile)."
+	else
+		echo "smfan is not running."
+		return 1
+	fi
+}
+
+run_rc_command "$1"

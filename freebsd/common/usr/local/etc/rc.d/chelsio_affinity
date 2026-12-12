@@ -1,0 +1,129 @@
+#!/bin/sh
+#
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Copyright (c) 2009-2026, The BSDRP Development Team
+# Copyright (c) 2024-2026, Greg Becker
+#
+# Bind Chelsio (cxgbe T5/T6) interrupt threads to CPUs in the card's NUMA domain.
+# Based on melifaro@FreeBSD.org's script in the BSD Router Project
+# (https://github.com/ocochard/BSDRP), reworked: the card's queues share out the domain's CPUs across its ports (port 0 on the first
+# cores, port 1 on the next) instead of every port starting over at the same cores, and
+# the err/evt vectors go to the domain's first CPU instead of floating.  It also hints at
+# hw.cxgbe.nrxq when a port's queue count doesn't match the domain's core count.
+
+# PROVIDE:	chelsio_affinity
+# REQUIRE:	FILESYSTEMS netif
+# KEYWORD:	nojail
+
+#
+# Add the following lines to /etc/rc.conf.local or /etc/rc.conf to enable it:
+#
+# chelsio_affinity_enable (bool):	NO by default.
+#		Set it to YES to bind each card's interrupt threads to its NUMA domain.
+# chelsio_affinity_avoidncpu (int):	0 by default.
+#		Leave this many CPUs at the start of the domain alone (no binding).
+# chelsio_affinity_dryrun (bool):	NO by default; YES only prints what it would do.
+
+. /etc/rc.subr
+
+name="chelsio_affinity"
+rcvar=${name}_enable
+
+start_cmd="chelsio_affinity_start"
+
+bind()
+{
+	echo "  bind ${card} $1 irq $2 to CPU $3"
+	if checkyesno chelsio_affinity_dryrun; then
+		echo "    (dry run) cpuset -l $3 -x $2"
+	else
+		/usr/bin/cpuset -l $3 -x $2
+	fi
+}
+
+# bind_card t6nex N
+bind_card()
+{
+	local dev domain cpus ncpus ports p kind name irq nq
+
+	card=$1$2
+	dev=dev.$1.$2
+	domain=$(/sbin/sysctl -n ${dev}.%domain 2>/dev/null)
+	[ -z "${domain}" ] && domain=0
+	ports=$(/sbin/sysctl -n ${dev}.nports 2>/dev/null)
+	[ -z "${ports}" ] && ports=0
+
+	# The domain's CPUs, one per core, minus the avoided ones
+	cpus=$(/usr/bin/cpuset -g -d ${domain} | sed 's/^.*mask: //; s/,//g' |
+	    awk -v t=${NTPC} -v a=${chelsio_affinity_avoidncpu} '
+		{ n = 0; for (i = 1 + a * t; i <= NF; i += t) printf "%s%s", (n++ ? " " : ""), $i; print "" }')
+	ncpus=$(echo ${cpus} | wc -w | tr -d " ")
+	echo "${card}: numa-domain ${domain}, ${ports} ports, ${ncpus} CPUs (${cpus})"
+	if [ ${ncpus} -eq 0 ]; then
+		echo "  no CPUs left in domain ${domain}; skipped"
+		return
+	fi
+
+	# err and evt: the domain's first CPU
+	set -- ${cpus}
+	for name in err evt; do
+		for irq in $(/usr/bin/vmstat -ai | sed -nE "/ ${card}:${name}( |$)/ s/^irq([0-9]+):.*/\1/p"); do
+			bind ${name} ${irq} $1
+		done
+	done
+
+	# The NIC queues (a) of every port, then any offload queues (A), one per CPU,
+	# carrying on from port to port and wrapping only when the CPUs run out.
+	# cxgbe numbers each port's queue vectors in hex: 0a0 ... 0a9, 0aa ... 0af.
+	set -- ${cpus}
+	for kind in a A; do
+		p=0
+		while [ ${p} -lt ${ports} ]; do
+			for irq in $(/usr/bin/vmstat -ai | sed -nE "/ ${card}:${p}${kind}[0-9a-f]+( |$)/ s/^irq([0-9]+):.*/\1/p"); do
+				[ $# -eq 0 ] && set -- ${cpus}
+				bind "port ${p}${kind}" ${irq} $1
+				shift
+			done
+			p=$((p + 1))
+		done
+	done
+
+	# Hint: one queue per core is the best fit (hw.cxgbe.nrxq is for every cxgbe port)
+	nq=$(/usr/bin/vmstat -ai | grep -cE " ${card}:0a[0-9a-f]+( |\$)")
+	if [ ${nq} -gt 0 ] && [ ${nq} -ne ${ncpus} ]; then
+		echo "  hint: each port has ${nq} rx queues and the domain ${ncpus} cores;" \
+		    "hw.cxgbe.nrxq=${ncpus} in /boot/loader.conf.local (and a reboot) gives one per core"
+	fi
+}
+
+chelsio_affinity_start()
+{
+	local type u units found
+
+	if [ $(/sbin/sysctl -n hw.ncpu) -le 2 ]; then
+		echo "Need 2 CPUs minimum"
+		return 0
+	fi
+	NTPC=$(/sbin/sysctl -n kern.smp.threads_per_core 2>/dev/null)
+	[ -z "${NTPC}" ] && NTPC=1
+
+	found=
+	for type in t5nex t6nex; do
+		units=$(/sbin/sysctl -N dev.${type} 2>/dev/null | sed -nE "s/^dev\.${type}\.([0-9]+)\.nports\$/\1/p")
+		for u in ${units}; do
+			found=1
+			bind_card ${type} ${u}
+		done
+	done
+	[ -z "${found}" ] && echo "No Chelsio card detected"
+	return 0
+}
+
+load_rc_config $name
+
+: ${chelsio_affinity_enable="NO"}
+: ${chelsio_affinity_avoidncpu=0}
+: ${chelsio_affinity_dryrun="NO"}
+
+run_rc_command "$1"

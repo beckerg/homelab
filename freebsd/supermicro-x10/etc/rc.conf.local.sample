@@ -1,0 +1,41 @@
+# rc.conf.local for a 100G router or test box on a Supermicro X10DRi or X10DRi-T (two
+# Xeon E5 v4) with NVIDIA ConnectX (mlx5) and Chelsio T6 (cxgbe) cards: the settings
+# that go with these scripts.  The host's own interfaces, addresses and services are
+# left out.
+
+ntpd_sync_on_start="YES"
+ntp_leapfile_sources="https://hpiers.obspm.fr/iers/bul/bulc/ntp/leap-seconds.list"
+clear_tmp_enable="YES"
+sendmail_enable="NONE"
+
+# random(4) doesn't harvest entropy from Ethernet traffic or interrupts (bits 5 and
+# 7 off), which otherwise costs time on every packet; as in the BSD Router Project.
+harvest_mask="351"
+
+# Bind the NICs' interrupt threads to the cores of their own CPU (rc.d/*_affinity).
+mellanox_affinity_enable="YES"
+chelsio_affinity_enable="YES"
+ixl_affinity_enable="YES"
+
+# mlx5 is built into the kernel (GENERIC), but its linuxkpi driver attaches
+# after the PCI bus's first pass, so devd replays a "nomatch" for the
+# ConnectX and devmatch tries to kldload mlx5.ko at every boot, which fails
+# ("already in kernel") with a warning.
+devmatch_blocklist="mlx5"
+
+# Clock and idle: powerd scales the clock (hiadaptive), but slows it only once load
+# falls under 15% (-i 15) and raises it from 50% (-r 50), so a burst after idle
+# isn't held at a low clock for long.  Idle cores may sleep as deep as C2 (41 us to
+# wake on these Xeons): 30 to 44 W less per machine at idle than C1, and about 2 s
+# of retransmits as a big transfer starts after idle.  Deeper states are the risk:
+# on a Ryzen router, C3 (350 us to wake) held off mlx5's transmit-completion
+# interrupts long enough to overflow its rings.
+powerd_flags="-a hiadaptive -n hiadaptive -i 15 -r 50"
+performance_cx_lowest="C2"
+economy_cx_lowest="C2"
+
+# Run both fan zones from the cards' and CPUs' temperatures (smfan).  For a
+# Chelsio card that runs warm whatever the fans do, start its curve higher:
+# smfan_flags="-t 70 -T 90".  With a 3 A card fan such as the FAN-0166L4, cap
+# it and lower its floor (see README.md): add "-X 85 -m 30".
+smfan_enable="YES"

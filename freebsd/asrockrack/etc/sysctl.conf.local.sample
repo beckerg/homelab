@@ -1,0 +1,40 @@
+# sysctl.conf.local for an ASRock Rack B650D4U-2L2T with an NVIDIA ConnectX card,
+# used as a 100G router or test box: functional settings only; the TCP and
+# socket-buffer tuning is left at FreeBSD's defaults.
+
+# no ICMP redirects (normal for a router)
+net.inet.ip.redirect=0
+
+# NFSv4 user and group names as strings
+vfs.nfs.enable_uidtostring=1
+vfs.nfsd.enable_stringtouid=1
+
+# SysV shared memory
+kern.ipc.shmall=262144
+
+# re-announce addresses after a link change (lagg)
+net.link.ether.inet.garp_rexmit_count=3
+
+# mlx5 (mce) transmit rings.  The default 1024 entries overflow when a 100G
+# burst arrives faster than the completion interrupt frees them: the driver
+# then drops the tail of the burst (ENOBUFS, vstats.tx_queue_dropped), and TCP
+# through a box that forwards stalls in ~250 ms retransmit timeouts.  16384
+# (the maximum) fixed it; 4096 didn't.
+dev.mce.0.conf.tx_queue_size=16384
+dev.mce.1.conf.tx_queue_size=16384
+
+# Receive rings: at the default 1024, receiving ~94 Gbit/s at MTU 1500 runs the
+# ring dry in bursts (vstats.rx_out_of_buffer, thousands per 15 s).  2048 ended
+# nearly all of that at full speed; 16384 did too, but cut the receiver to
+# ~78 Gbit/s.
+dev.mce.0.conf.rx_queue_size=2048
+dev.mce.1.conf.rx_queue_size=2048
+
+# CPU clock, FreeBSD 16 and later only (CPPC, the hwpstate_amd driver; 15.x has no
+# such sysctls and just reports "unknown oid"): let the CPU choose its own clock
+# (desired_performance 0), leaning to efficiency (epp 128 of 0-255), instead of
+# pinned at full speed.  On a Ryzen 9 9950X forwarding at 100G: about 50 W less and
+# 13°F cooler at idle, the same throughput, and a few hundred retransmits as a burst
+# starts after idle.  Setting CPU 0 sets all of them; powerd has no effect under CPPC.
+dev.hwpstate_amd.0.desired_performance=0
+dev.hwpstate_amd.0.epp=128

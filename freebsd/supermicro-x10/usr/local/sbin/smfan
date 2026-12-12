@@ -1,0 +1,279 @@
+#!/bin/sh
+#
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Copyright (c) 2026, Greg Becker
+#
+# smfan -- run a Supermicro X10 board's two fan zones from the temperatures that matter:
+# the card zone (FANA, FANB) from the add-in cards (the hottest optical module on any of
+# them, the ConnectX chip and the Chelsio T5/T6 chip), the CPU zone (FAN1-FAN6) from the
+# CPUs.
+# The BMC can't see the cards; in Heavy IO it ran the machine's card fan from the
+# onboard 10G chip's sensor.
+#
+#   smfan [options]
+#   smfan -h
+#   -1            one pass, then exit
+#   -A ambientC   intake below which a stop restores the BMC's mode (25 C, 77 F)
+#   -C chiphighC  ConnectX chip high mark (80 C, 176 F)
+#   -c chiplowC   ConnectX chip low mark (60 C, 140 F)
+#   -H hystC      hysteresis when slowing down (1 C)
+#   -h            print this list
+#   -I sensor     the BMC sensor that -A reads, spaces as _ (System_Temp)
+#   -i secs       seconds between passes (30)
+#   -L highC      module high mark (43 C, 109 F)
+#   -l lowC       module low mark (36 C, 97 F)
+#   -m cardmin%   card zone lowest duty (40)
+#   -n            dry run: print readings and duties, change nothing
+#   -p cpumin%    CPU zone lowest duty (30)
+#   -T t6highC    Chelsio chip high mark (75 C, 167 F)
+#   -t t6lowC     Chelsio chip low mark (55 C, 131 F)
+#   -U cpuhighC   CPU high mark (80 C, 176 F; the BMC warns at 88 C)
+#   -u cpulowC    CPU low mark (50 C, 122 F)
+#   -X cardmax%   card zone highest duty (100), e.g. 85 for a 3 A card fan
+#
+# Options go in smfan_flags in rc.conf, e.g. "-t 70 -T 90" for a Chelsio card that runs
+# warm whatever the fans do, or "-X 85" for a 3 A card fan on a header rated for 3 A (a
+# fan's power falls roughly with the cube of its speed, so 85% draws about 60%).
+#
+# Each zone runs at its lowest duty while its readings are at or below their low marks
+# and rises in a straight line to 100% at the high marks; the hottest reading wins.  The
+# card zone (FANA, FANB) follows the modules, the ConnectX chip and the Chelsio chip; the
+# CPU zone (FAN1-6) follows the CPUs and the Chelsio chip too (a Chelsio card can sit
+# in the CPU fans' airflow).
+# Both zones go to 100% when any sensor the BMC knows (DIMMs, VRMs, PCH, the 10G chip...)
+# comes within 10 C of its warning threshold, the card zone when there's no card reading
+# at all, and the CPU zone when the BMC gives no CPU reading for 2 minutes; the card zone
+# never goes above cardmax% (-X), not even then.  As in
+# arfan: up at once, down at most 5 points a pass, changes under 3 points ignored,
+# and slowing down judges by the readings plus hystC (1 C), so a reading hovering on a
+# boundary doesn't make the fans hunt.
+#
+# The BMC only leaves the zones alone in Full mode (raw 0x30 0x45 0x01 0x01); in
+# Standard, Optimal or Heavy IO it resets them within seconds.  smfan sets Full and the
+# zone duties (raw 0x30 0x70 0x66 0x01 <zone> <duty>; zone 0 = FAN1-6, 1 = FANA/FANB),
+# and writes them every pass (30 s), so a BMC reset or a mode change in the web UI is
+# undone.  At start it saves the BMC's fan mode in /var/db/smfan.bmc, unless that file
+# is there already (after a crash, the BMC would still be in the Full mode smfan set).
+# Stopping it (TERM, INT, HUP) puts that mode back while the intake air is under
+# ambientC, and otherwise leaves Full on, every fan at 100% (the card fans at cardmax%),
+# and keeps the file for the next stop.  Changes go to syslog (tag smfan).
+# Needs root, and ipmitool (sysutils/ipmitool).  Tested on X10DRi and X10DRi-T boards
+# (BMC 3.91) with ConnectX-5 and Chelsio T6 cards.
+
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
+IPMI=/usr/local/bin/ipmitool
+interval=30 cmin=40 cmax=100 pmin=30 low=36 high=43 clow=60 chigh=80 tlow=55 thigh=75
+ulow=50 uhigh=80 hyst=1 margin=10 ambient=25 sensor=System_Temp dry= once=
+SAVE=/var/db/smfan.bmc
+
+usage()
+{
+	# the usage and option list from the comment at the top of this file
+	awk '/^#   smfan \[/ {p = 1} p && /^#$/ {exit} p {sub(/^#   /, ""); print}' "$0"
+	exit ${1:-2}
+}
+
+while getopts :1A:C:c:H:hI:i:L:l:m:np:T:t:U:u:X: o; do
+	case $o in
+	1) once=1 ;;
+	A) ambient=$OPTARG ;;
+	C) chigh=$OPTARG ;;
+	c) clow=$OPTARG ;;
+	H) hyst=$OPTARG ;;
+	h) usage 0 ;;
+	I) sensor=$OPTARG ;;
+	i) interval=$OPTARG ;;
+	L) high=$OPTARG ;;
+	l) low=$OPTARG ;;
+	m) cmin=$OPTARG ;;
+	n) dry=1 ;;
+	p) pmin=$OPTARG ;;
+	T) thigh=$OPTARG ;;
+	t) tlow=$OPTARG ;;
+	U) uhigh=$OPTARG ;;
+	u) ulow=$OPTARG ;;
+	X) cmax=$OPTARG ;;
+	*) usage >&2 ;;
+	esac
+done
+for v in "$interval" "$cmin" "$cmax" "$pmin" "$low" "$high" "$clow" "$chigh" "$tlow" \
+    "$thigh" "$ulow" "$uhigh" "$hyst" "$ambient"; do
+	case $v in ''|*[!0-9]*) usage >&2 ;; esac
+done
+[ "$interval" -ge 5 ] && [ "$cmin" -ge 20 ] && [ "$cmin" -le "$cmax" ] && [ "$cmax" -le 100 ] &&
+    [ "$pmin" -ge 20 ] &&
+    [ "$pmin" -le 100 ] && [ "$low" -lt "$high" ] && [ "$clow" -lt "$chigh" ] &&
+    [ "$tlow" -lt "$thigh" ] && [ "$ulow" -lt "$uhigh" ] && [ "$hyst" -le 5 ] || usage >&2
+[ "$(id -u)" -eq 0 ] || { echo "smfan: needs root (ipmitool), even for -n" >&2; exit 1; }
+
+say() { if [ -n "$dry" ]; then echo "$(date +%T) $*"; else logger -t smfan -- "$*"; fi; }
+cf() { [ "$1" = - ] && echo "-" || echo "$1" | awk '{printf "%.1f C (%.0f F)", $1, $1 * 9 / 5 + 32}'; }
+max() { echo "$1 $2" | awk '{print ($1 == "-" || ($2 != "-" && $2 + 0 > $1 + 0)) ? $2 : $1}'; }
+plus() { [ "$1" = - ] && echo - || echo "$1" | awk -v h=$2 '{printf "%.1f", $1 + h}'; }
+mode() { $IPMI raw 0x30 0x45 0x00 2>/dev/null | tr -d ' \n'; }
+setzone() { $IPMI raw 0x30 0x70 0x66 0x01 $1 $(printf '0x%02x' $2) >/dev/null 2>&1; }
+# The intake air, in whole C, from the BMC sensor -I names; nothing when there's no reading.
+intake() { $IPMI sdr get "$(echo "$sensor" | tr _ ' ')" 2>/dev/null | awk -F: '/Sensor Reading/ {split($2, a, " "); if (a[1] ~ /^-?[0-9.]+$/) printf "%d", a[1]}'; }
+
+# The hottest optical module, ConnectX chip and Chelsio chip, in C ("-" when absent).
+cards()
+{
+	local i n o v m x t
+
+	m=- x=- t=-
+	# every interface with a module that reports its temperature: ConnectX (mce), Chelsio
+	# (cc, cxl), Intel (ixl, ix)...; the others print nothing
+	for i in $(ifconfig -l); do
+		v=$(ifconfig -v $i 2>/dev/null | awk '/module temperature:/ {print $3; exit}')
+		[ -n "$v" ] && m=$(max "$m" "$v")
+	done
+	for n in $(sysctl -N dev.mce 2>/dev/null | sed -nE 's/^dev\.mce\.([0-9]+)\.hw_temperature$/\1/p'); do
+		v=$(sysctl -n dev.mce.$n.hw_temperature 2>/dev/null) &&
+		    [ -n "$v" ] && x=$(max "$x" "$(echo $v | awk '{printf "%.1f", $1 / 1000}')")
+	done
+	for n in t5nex t6nex; do
+		for o in $(sysctl -N dev.$n 2>/dev/null | sed -nE "s/^(dev\.$n\.[0-9]+\.temperature)\$/\1/p"); do
+			v=$(sysctl -n $o 2>/dev/null) && [ -n "$v" ] && t=$(max "$t" "$v")
+		done
+	done
+	echo "$m $x $t"
+}
+
+# The warning (upper non-critical) thresholds of the BMC's temperature sensors, read
+# once: "name unc" pairs, spaces in names turned into _.
+thresholds()
+{
+	$IPMI sensor 2>/dev/null | awk -F'|' '$3 ~ /degrees C/ && $8 ~ /[0-9]/ {
+	    n = $1; gsub(/^ +| +$/, "", n); gsub(/ /, "_", n); printf "%s %d ", n, $8}'
+}
+
+# The hottest CPU, and the sensor closest to its warning threshold and how close (C).
+board()
+{
+	$IPMI sdr type Temperature 2>/dev/null | awk -v th="$TH" '
+	    BEGIN { n = split(th, a, " "); for (i = 1; i < n; i += 2) unc[a[i]] = a[i + 1] }
+	    { split($0, f, "|"); name = f[1]; gsub(/^ +| +$/, "", name); gsub(/ /, "_", name)
+	      if (f[5] !~ /degrees C/) next
+	      v = f[5] + 0
+	      if (name ~ /^CPU[0-9]*_Temp$/ && (cpu == "" || v > cpu)) cpu = v
+	      if ((name in unc) && (mg == "" || unc[name] - v < mg)) { mg = unc[name] - v; mn = name } }
+	    END { printf "%s %s %s\n", (cpu == "" ? "-" : cpu), (mg == "" ? "-" : mg), (mn == "" ? "-" : mn) }'
+}
+
+# The card and CPU zone duties for: module chip chelsio cpu margin
+targets()
+{
+	echo "$*" | awk -v cmin=$cmin -v cmax=$cmax -v pmin=$pmin -v l=$low -v h=$high -v cl=$clow \
+	    -v ch=$chigh -v tl=$tlow -v th=$thigh -v ul=$ulow -v uh=$uhigh -v mg=$margin '
+	    function lin(v, a, b, mn) { return v <= a ? mn : v >= b ? 100 : mn + (100 - mn) * (v - a) / (b - a) }
+	    function hi(a, b) { return a > b ? a : b }
+	    { c = cmin; nc = 0
+	      if ($1 != "-") { c = hi(c, lin($1, l, h, cmin)); nc++ }
+	      if ($2 != "-") { c = hi(c, lin($2, cl, ch, cmin)); nc++ }
+	      if ($3 != "-") { c = hi(c, lin($3, tl, th, cmin)); nc++ }
+	      if (nc == 0) c = 100
+	      p = ($4 == "-") ? 100 : lin($4, ul, uh, pmin)
+	      if ($3 != "-") p = hi(p, lin($3, tl, th, pmin))
+	      if ($5 != "-" && $5 <= mg) { c = 100; p = 100 }
+	      if (c > cmax) c = cmax
+	      printf "%d %d\n", int(c + 0.999), int(p + 0.999) }'
+}
+
+# The next duty for a zone: step cur up-target down-target
+step()
+{
+	if [ -z "$1" ]; then
+		echo $2
+	elif [ $2 -ge $(($1 + 3)) ]; then
+		echo $2
+	elif [ $3 -le $(($1 - 3)) ]; then
+		n=$(($1 - 5)); [ $n -lt $3 ] && n=$3; echo $n
+	else
+		echo $1
+	fi
+}
+
+ccur= pcur= failed= bfail=0 lu= lg= lgn= sp=
+stop()
+{
+	local a m
+
+	[ -n "$sp" ] && kill $sp 2>/dev/null	# the pending sleep, so daemon(8) sees us go
+	if [ -z "$dry" ]; then
+		a=$(intake) m=
+		[ -s $SAVE ] && m=$(cat $SAVE)
+		if [ -n "$a" ] && [ "$a" -lt "$ambient" ] && [ -n "$m" ] &&
+		    $IPMI raw 0x30 0x45 0x01 0x$m >/dev/null 2>&1; then
+			rm -f $SAVE
+			say "stopped; intake $(cf $a), so the BMC's own fan mode ($m) is back"
+		else
+			$IPMI raw 0x30 0x45 0x01 0x01 >/dev/null 2>&1
+			setzone 0x00 100; setzone 0x01 $cmax
+			say "stopped; intake $(cf ${a:--}), so every fan at 100% (Full)" \
+			    "$([ $cmax -lt 100 ] && echo "but the card fans at ${cmax}% ")instead of" \
+			    "the BMC's mode (${m:-not saved})"
+		fi
+	fi
+	exit 0
+}
+trap stop TERM INT HUP
+
+# The BMC's own fan mode, for stop to put back.
+if [ -z "$dry" ] && [ ! -s $SAVE ]; then
+	m=$(mode)
+	[ -n "$m" ] && echo "$m" > $SAVE && say "saved the BMC's fan mode ($m) in $SAVE"
+fi
+
+TH=$(thresholds)
+[ -n "$TH" ] || say "couldn't read the BMC's thresholds; the 10 C margin check is off"
+say "started: card zone ${cmin}% up to ${low} C on the hottest module (${clow} C ConnectX," \
+    "${tlow} C Chelsio), 100% from ${high} C (${chigh}, ${thigh})$([ $cmax -lt 100 ] &&
+    echo ", capped at ${cmax}%"); CPU zone ${pmin}% up to" \
+    "${ulow} C on the CPUs (${tlow} C Chelsio), 100% from ${uhigh} C (${thigh});" \
+    "${hyst} C hysteresis, every ${interval} s"
+while :; do
+	set -- $(cards)
+	m=$1 x=$2 t=$3
+	set -- $(board)
+	u=$1 g=$2 gn=$3
+	if [ "$u" = - ]; then
+		bfail=$((bfail + 1))
+		[ $bfail -eq 1 ] && say "no CPU temperature from the BMC; using the last for up to 2 min"
+		[ $bfail -le 4 ] && [ -n "$lu" ] && u=$lu g=$lg gn=$lgn
+	else
+		[ $bfail -gt 0 ] && say "BMC readings back"
+		bfail=0 lu=$u lg=$g lgn=$gn
+	fi
+	set -- $(targets $m $x $t $u $g)
+	ct=$1 pt=$2
+	set -- $(targets $(plus $m $hyst) $(plus $x $hyst) $(plus $t $hyst) $(plus $u $hyst) $(plus $g -$hyst))
+	cnew=$(step "$ccur" $ct $1) pnew=$(step "$pcur" $pt $2)
+	why="module $(cf $m), ConnectX $(cf $x), Chelsio $(cf $t), CPU $(cf $u); $gn ${g} C under its warning"
+	if [ -n "$dry" ]; then
+		say "card zone ${ccur:-?}% -> ${cnew}% (target ${ct}%), CPU zone ${pcur:-?}% -> ${pnew}%" \
+		    "(target ${pt}%): $why"
+		ccur=$cnew pcur=$pnew
+	else
+		md=$(mode)
+		if [ "$md" != 01 ]; then
+			$IPMI raw 0x30 0x45 0x01 0x01 >/dev/null 2>&1 &&
+			    say "fan mode was ${md:-unreadable}; set Full"
+		fi
+		if setzone 0x01 $cnew && setzone 0x00 $pnew; then
+			[ -n "$failed" ] && say "ipmitool works again"
+			failed=
+			[ "$cnew" != "$ccur" ] || [ "$pnew" != "$pcur" ] &&
+			    say "card zone ${ccur:-?}% -> ${cnew}%, CPU zone ${pcur:-?}% -> ${pnew}%: $why"
+			ccur=$cnew pcur=$pnew
+		else
+			[ -z "$failed" ] && say "ipmitool failed setting the zones; trying every pass"
+			failed=1
+		fi
+	fi
+	[ -n "$once" ] && exit 0
+	sleep $interval &
+	sp=$!
+	wait $sp
+	sp=
+done

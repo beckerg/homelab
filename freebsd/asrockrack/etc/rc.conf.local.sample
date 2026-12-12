@@ -1,0 +1,38 @@
+# rc.conf.local for a 100G router or test box on an ASRock Rack B650D4U-2L2T (AMD
+# Ryzen) with an NVIDIA ConnectX (mlx5) card: the settings that go with these scripts.
+# The host's own interfaces, addresses and services are left out.
+
+ntpd_sync_on_start="YES"
+ntp_leapfile_sources="https://hpiers.obspm.fr/iers/bul/bulc/ntp/leap-seconds.list"
+clear_tmp_enable="YES"
+sendmail_enable="NONE"
+
+# random(4) doesn't harvest entropy from Ethernet traffic or interrupts (bits 5 and
+# 7 off), which otherwise costs time on every packet; as in the BSD Router Project.
+harvest_mask="351"
+
+# Bind the NICs' interrupt threads to the cores of their own CPU (rc.d/*_affinity).
+mellanox_affinity_enable="YES"
+chelsio_affinity_enable="YES"
+ixl_affinity_enable="YES"
+
+# mlx5 is built into the kernel (GENERIC), but its linuxkpi driver attaches
+# after the PCI bus's first pass, so devd replays a "nomatch" for the
+# ConnectX and devmatch tries to kldload mlx5.ko at every boot, which fails
+# ("already in kernel") with a warning.
+devmatch_blocklist="mlx5"
+
+# Clock and idle.  On FreeBSD 16 the CPU picks its own clock (CPPC, set in
+# sysctl.conf.local) and powerd has no effect; on 15.x powerd steps the clock, and
+# full clock (max) keeps a burst after idle from running slow until powerd catches
+# up.  Idle cores may sleep as deep as C2 (18 us to wake on this Ryzen), but not
+# C3 (350 us), which held off mlx5's transmit-completion interrupts long enough
+# to overflow its rings.
+powerd_flags="-n max -a max"
+performance_cx_lowest="C2"
+economy_cx_lowest="C2"
+
+# Run the card fans from the ConnectX temperatures (arfan); these marks hold the
+# modules near 95 F while the incoming air is cool enough to allow it.
+arfan_enable="YES"
+arfan_flags="-l 33 -L 40"

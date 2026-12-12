@@ -1,0 +1,18 @@
+#!/bin/sh
+# A notify script for NUT's upsmon: mail root about each power event, and on battery
+# cap the CPU clock with powercap, lifting the cap when mains power is back.  upsmon runs
+# it as nut, with the message as its argument and UPSNAME and NOTIFYTYPE in the
+# environment.  Install it as /usr/local/etc/nut/notify.sh (root:nut, mode 750) and
+# point upsmon.conf at it:
+#
+#   NOTIFYCMD /usr/local/etc/nut/notify.sh
+#   NOTIFYFLAG ONBATT SYSLOG+WALL+EXEC
+#   NOTIFYFLAG ONLINE SYSLOG+WALL+EXEC
+#
+# (and EXEC on any other events you want mailed).  powercap needs the sudoers rule in
+# /usr/local/etc/sudoers.d/nut-powercap.sample.
+echo "$*" | /usr/bin/mail -s "$(hostname -s) UPS ${UPSNAME:-?}: ${NOTIFYTYPE:-event}" root
+
+case $NOTIFYTYPE in
+ONBATT|ONLINE) /usr/local/bin/sudo -n /usr/local/sbin/powercap ;;
+esac

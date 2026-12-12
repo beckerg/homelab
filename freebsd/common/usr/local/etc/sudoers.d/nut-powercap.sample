@@ -1,0 +1,6 @@
+# Lets upsmon's notify script, which runs as nut, run powercap as root: that one
+# command, and with no arguments, since powercap reads the UPS status itself and its
+# options from powercap_flags in rc.conf.  Install it as
+# /usr/local/etc/sudoers.d/nut-powercap (sudo skips names with a dot), mode 440, and
+# check it with visudo -c.
+nut ALL=(root) NOPASSWD: /usr/local/sbin/powercap ""

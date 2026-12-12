@@ -1,0 +1,56 @@
+# loader.conf.local for a Supermicro X10DRi or X10DRi-T (two Xeon E5 v4) with NVIDIA
+# ConnectX and Chelsio T6 cards: boot, hardware and functional settings only.
+# Performance tuning (netisr, queue lengths, TCP, ix, hwpmc, mitigation overrides) is
+# left at FreeBSD's defaults, to measure from them and add back only what helps.
+
+# console on serial and EFI
+blanktime="60"
+console="efi"
+boot_multiple="YES"
+boot_serial="YES"
+
+# CPU microcode updates; SMT off
+cpuctl_load="YES"
+cpu_microcode_load="YES"
+cpu_microcode_name="/boot/firmware/intel-ucode.bin"
+machdep.hyperthreading_allowed="0"
+
+# modules: IPMI (smfan's ipmitool needs it), temperature sensors, POSIX semaphores
+sem_load="YES"
+ipmi_load="YES"
+coretemp_load="YES"
+
+# the boot disks are a gmirror
+geom_mirror_load="YES"
+
+# Chelsio (cxgbe): how it loads and which offloads it gets
+t4fw_cfg_load="NO"
+t5fw_cfg_load="NO"
+t6fw_cfg_load="NO"
+if_cxgbe_load="NO"
+hw.cxgbe.toecaps_allowed="0"
+hw.cxgbe.rdmacaps_allowed="0"
+hw.cxgbe.iscsicaps_allowed="0"
+hw.cxgbe.fcoecaps_allowed="0"
+
+# 16 rx queues per port, one per core of the card's CPU (rc.d/chelsio_affinity
+# binds them; it suggests this value when the counts don't match)
+hw.cxgbe.nrxq="16"
+
+# the onboard igb ports are not used
+hint.igb.0.disabled="1"
+hint.igb.1.disabled="1"
+
+# storage: SAS controller I/O size, ZFS ARC cap (8 GB), 1 MB buffers for NFS I/O
+vfs.zfs.arc.max="8589934592"
+vfs.maxbcachebuf="1048576"
+hw.mps.max_io_pages=32
+
+# no wait for USB at boot; a bigger kernel message buffer
+hw.usb.no_boot_wait="1"
+kern.msgbufsize="524288"
+
+# mlx5 (ConnectX): skip the firmware-dump setup at attach, a walk of the card's
+# register space through PCI config space that took minutes on one card; it
+# only costs mlx5tool -e dumps
+hw.mlx5.fw_dump_enable="0"

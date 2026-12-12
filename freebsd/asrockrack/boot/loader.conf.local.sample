@@ -1,0 +1,35 @@
+# loader.conf.local for an ASRock Rack B650D4U-2L2T (AMD Ryzen) with an NVIDIA
+# ConnectX card: boot, hardware and functional settings only.  Performance tuning
+# (netisr, queue lengths, TCP, hwpmc, mitigation overrides) is left at FreeBSD's
+# defaults, to measure from them and add back only what helps.
+
+# console on serial and EFI
+blanktime="60"
+console="efi"
+boot_multiple="YES"
+boot_serial="YES"
+
+# CPU microcode updates; SMT off
+cpuctl_load="YES"
+cpu_microcode_load="YES"
+cpu_microcode_name="/boot/firmware/amd-ucode.bin"
+machdep.hyperthreading_allowed="0"
+
+# modules: IPMI (arfan's ipmitool needs it), temperature sensors, POSIX semaphores
+sem_load="YES"
+ipmi_load="YES"
+coretemp_load="YES"
+amdtemp_load="YES"
+
+# storage: ZFS ARC cap (8 GB), 1 MB buffers for NFS I/O
+vfs.zfs.arc.max="8589934592"
+vfs.maxbcachebuf="1048576"
+
+# no wait for USB at boot; a bigger kernel message buffer
+hw.usb.no_boot_wait=1
+kern.msgbufsize="524288"
+
+# mlx5 (ConnectX): skip the firmware-dump setup at attach, a walk of the card's
+# register space through PCI config space that took minutes on one card; it
+# only costs mlx5tool -e dumps
+hw.mlx5.fw_dump_enable="0"
