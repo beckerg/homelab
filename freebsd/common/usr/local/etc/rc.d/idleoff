@@ -1,0 +1,71 @@
+#!/bin/sh
+#
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Copyright (c) 2026, Greg Becker
+#
+# PROVIDE: idleoff
+# REQUIRE: LOGIN syslogd
+# KEYWORD: nojail shutdown
+#
+# Power the machine off once it has been idle for a while (/usr/local/sbin/idleoff,
+# under daemon(8), which restarts it if it dies).  In rc.conf:
+#   idleoff_enable="YES"
+#   idleoff_flags=""	# e.g. "-m 120"; "idleoff -h" lists the options
+# "service idleoff stop" keeps the machine up until "service idleoff start" or the next
+# boot; each start counts the idle time from zero.
+
+. /etc/rc.subr
+
+name=idleoff
+rcvar=idleoff_enable
+desc="Power off after a while idle"
+
+load_rc_config $name
+: ${idleoff_enable:="NO"}
+: ${idleoff_flags:=""}
+
+pidfile=/var/run/idleoff.pid
+start_cmd="idleoff_start"
+stop_cmd="idleoff_stop"
+status_cmd="idleoff_status"
+extra_commands="status"
+
+idleoff_running()
+{
+	[ -s $pidfile ] && kill -0 $(cat $pidfile) 2>/dev/null
+}
+
+idleoff_start()
+{
+	if idleoff_running; then
+		echo "idleoff is already running as pid $(cat $pidfile)."
+		return 1
+	fi
+	echo "Starting idleoff."
+	/usr/sbin/daemon -f -r -S -T idleoff -P $pidfile /usr/local/sbin/idleoff ${idleoff_flags}
+}
+
+idleoff_stop()
+{
+	if ! idleoff_running; then
+		echo "idleoff is not running."
+		return 1
+	fi
+	echo "Stopping idleoff."
+	kill -TERM $(cat $pidfile)
+	n=0
+	while idleoff_running && [ $n -lt 10 ]; do sleep 1; n=$((n + 1)); done
+}
+
+idleoff_status()
+{
+	if idleoff_running; then
+		echo "idleoff is running as pid $(cat $pidfile)."
+	else
+		echo "idleoff is not running."
+		return 1
+	fi
+}
+
+run_rc_command "$1"

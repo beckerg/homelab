@@ -1,0 +1,191 @@
+#!/bin/sh
+#
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Copyright (c) 2026, Greg Becker
+#
+# idleoff -- power the machine off once it has been idle for a while: nobody logged
+# in, the CPUs quiet and no interface busy.
+#
+#   idleoff [options]
+#   idleoff -h
+#   -h            print this list
+#   -i secs       seconds between checks (60)
+#   -l load       5-minute load average at or above which the machine is busy (0.5)
+#   -m mins       idle minutes before powering off (60)
+#   -n            dry run: log the checks, and when the time comes log the power-off
+#                 instead of doing it (and start counting again)
+#   -r mbits      Mbit/s, in or out on any one interface, at or above which the
+#                 machine is busy (10)
+#   -w mins       warn everyone logged in (wall) this many minutes before powering
+#                 off; 0 doesn't warn (5)
+#
+# Busy means any of: a login session typed in since the last check (a console, a tty
+# or an ssh login shell, by its terminal's access time; one left logged in and
+# untouched doesn't count, even with a program printing to it, nor do commands run
+# over ssh without a terminal), the 5-minute load average at or above load (-l), or an
+# interface other than lo0 moving at least mbits (-r) in or out since the last check.
+# Each busy check starts the idle time over; after mins (-m) of idle checks in a row
+# it logs why and runs shutdown -p now.
+#
+# Warn minutes (-w) before that it tells everyone logged in, with wall(1), when it
+# will power off and how to keep it up, and if the machine gets busy again in the
+# meantime that the power-off is off.  (Not shutdown +minutes: in its last 5 minutes
+# that keeps everyone but root from logging in to stop it.)  The idle time also starts
+# over when idleoff starts, so "service idleoff stop" keeps the machine up until
+# "service idleoff start" or the next boot.  Changes go to syslog (tag idleoff).
+
+usage()
+{
+	# the usage and option list from the comment at the top of this file
+	awk '/^#   idleoff \[options\]/ {p = 1} p && /^#$/ {exit} p {sub(/^#   /, ""); print}' "$0"
+	exit ${1:-2}
+}
+
+die()
+{
+	echo "idleoff: $*" >&2
+	exit 2
+}
+
+isnum()
+{
+	echo "$1" | grep -Eq '^[0-9]+(\.[0-9]+)?$'
+}
+
+dry= interval=60 load=0.5 mins=60 mbits=10 warn=5
+while getopts :hi:l:m:nr:w: opt; do
+	case $opt in
+	h)	usage 0 ;;
+	i)	interval=$OPTARG ;;
+	l)	load=$OPTARG ;;
+	m)	mins=$OPTARG ;;
+	n)	dry=1 ;;
+	r)	mbits=$OPTARG ;;
+	w)	warn=$OPTARG ;;
+	*)	usage >&2 ;;
+	esac
+done
+shift $((OPTIND - 1))
+[ $# -eq 0 ] || usage >&2
+for v in "$interval" "$load" "$mins" "$mbits"; do
+	isnum "$v" || die "not a number: $v"
+done
+for v in "$interval" "$mins"; do
+	echo "$v" | grep -Eq '^[1-9][0-9]*$' || die "-i and -m take whole numbers: $v"
+done
+echo "$warn" | grep -Eq '^[0-9]+$' && [ $warn -lt $mins ] ||
+    die "-w takes whole minutes under -m: $warn"
+
+say()
+{
+	logger -t idleoff "$*"
+}
+
+# "name inbytes outbytes" for each interface but lo0, one line each
+bytes()
+{
+	netstat -ibn -f link | awk '$1 !~ /^lo[0-9]/ && $3 ~ /^<Link#/ {print $1, $(NF-4), $(NF-1)}'
+}
+
+# Why the machine is busy, or nothing when it's idle.  $1 is the bytes() output from
+# the last check, $2 the seconds since then.
+busy()
+{
+	local a l t u
+
+	# A session counts when someone typed in it since the last check: its terminal's
+	# access time (input).  Not who -u: its idle time is from the last output, so a
+	# loop printing to an untouched terminal would keep the machine up.
+	u=0
+	for t in $(who | awk '{print $2}'); do
+		a=$(stat -f %a /dev/$t 2>/dev/null) || continue
+		[ $(($(date +%s) - a)) -le $interval ] && u=$((u + 1))
+	done
+	if [ "$u" -gt 0 ]; then
+		echo "$u login session(s) in use"
+		return
+	fi
+	l=$(sysctl -n vm.loadavg | awk '{print $3}')
+	if awk -v l="$l" -v m="$load" 'BEGIN {exit !(l >= m)}'; then
+		echo "5-minute load $l"
+		return
+	fi
+	bytes | LAST="$1" awk -v secs="$2" -v m="$mbits" '
+		BEGIN {
+			n = split(ENVIRON["LAST"], a, "\n")
+			for (i = 1; i <= n; i++) {
+				split(a[i], f, " ")
+				in0[f[1]] = f[2]
+				out0[f[1]] = f[3]
+			}
+		}
+		$1 in in0 && secs > 0 {
+			ri = ($2 - in0[$1]) * 8 / secs / 1e6
+			ro = ($3 - out0[$1]) * 8 / secs / 1e6
+			if (ri >= m || ro >= m) {
+				printf "%s at %.0f Mbit/s in, %.0f out\n", $1, ri, ro
+				exit
+			}
+		}'
+}
+
+# tell everyone logged in (in a dry run, only the log)
+tell()
+{
+	say "$*"
+	[ -z "$dry" ] && echo "idleoff: $(hostname -s) $*" | wall
+}
+
+stopped()
+{
+	kill $nap 2>/dev/null
+	[ -n "$warned" ] && tell "won't power off: idleoff stopped"
+	say "stopped"
+	exit 0
+}
+
+trap stopped TERM INT HUP
+
+say "started: power off after ${mins} idle minutes (no logins in use, 5-minute" \
+    "load under ${load}, every interface under ${mbits} Mbit/s), warning ${warn}" \
+    "minutes before, checking every ${interval} s${dry:+; dry run}"
+since=$(date +%s) last=$(bytes) then=$(date +%s) was=starting warned= nap=
+while :; do
+	# sleep in the background, so a stop signal ends the wait at once; away from
+	# daemon(8)'s output pipe, which it waits on to close
+	sleep $interval > /dev/null 2>&1 &
+	nap=$!
+	wait $nap
+	now=$(date +%s)
+	why=$(busy "$last" $((now - then)))
+	last=$(bytes) then=$now
+	if [ -n "$why" ]; then
+		case $was in ""|starting) say "busy: $why" ;; esac
+		[ -n "$warned" ] && tell "won't power off after all: $why"
+		was=$why since=$now warned=
+		continue
+	fi
+	if [ -n "$was" ]; then
+		say "idle since $(date -r $since +%T); power off at" \
+		    "$(date -r $((since + mins * 60)) +%T) if it stays idle"
+		was=
+	fi
+	if [ $warn -gt 0 ] && [ -z "$warned" ] &&
+	    [ $((now - since)) -ge $(((mins - warn) * 60)) ]; then
+		tell "has been idle since $(date -r $since +%H:%M) and powers off at" \
+		    "$(date -r $((since + mins * 60)) +%H:%M) unless it gets busy; to keep it up:" \
+		    "sudo service idleoff stop"
+		warned=1
+	fi
+	if [ $((now - since)) -ge $((mins * 60)) ]; then
+		if [ -n "$dry" ]; then
+			say "idle ${mins} minutes: would power off now (dry run)"
+			since=$now warned=
+			continue
+		fi
+		say "idle ${mins} minutes: powering off"
+		shutdown -p now "idleoff: idle ${mins} minutes"
+		exit 0
+	fi
+done

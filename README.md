@@ -1,6 +1,6 @@
 # homelab
 
-FreeBSD scripts for servers with fast NICs: interrupt affinity for the NICs, fan control driven by the NICs' own temperatures, and holding the CPU at its lowest speed while the UPS runs on battery. They're laid out by machine type, each in the FreeBSD directory structure it installs into:
+FreeBSD scripts for servers with fast NICs: interrupt affinity for the NICs, fan control driven by the NICs' own temperatures, holding the CPU at its lowest speed while the UPS runs on battery, and powering a machine off once it has sat idle. They're laid out by machine type, each in the FreeBSD directory structure it installs into:
 
 - `freebsd/common` works on any machine.
 - `freebsd/asrockrack` is for ASRock Rack boards with an AST2600 BMC.
@@ -24,7 +24,7 @@ These rc.d scripts bind a NIC's interrupt threads one per core, and only on the 
 
 ## Fan control
 
-The BMCs on these boards run the fans from the CPU and board sensors; they can't see the temperatures of the NICs' chips and optical modules. The two daemons below, arfan and smfan, read them (ConnectX modules and chips through mce(4), the Chelsio chip through cxgbe(4)) and set the fans through the BMC with ipmitool (sysutils/ipmitool). Each runs under daemon(8) from its rc.d script, logs its changes to syslog, and lists its options with `-h`. Each saves the BMC's own fan settings when it starts and puts them back when it stops, unless the intake air is 77°F (25°C) or warmer; then it leaves the fans at 100%, as the safer choice.
+The BMCs on these boards run the fans from the CPU and board sensors; they can't see the temperatures of the NICs' chips and optical modules. The two daemons below, arfan and smfan, read them (the optical modules on any card through ifconfig, the ConnectX chips through mce(4), the Chelsio chip through cxgbe(4)) and set the fans through the BMC with ipmitool (sysutils/ipmitool). Each runs under daemon(8) from its rc.d script, logs its changes to syslog, and lists its options with `-h`. Each saves the BMC's own fan settings when it starts and puts them back when it stops, unless the intake air is 77°F (25°C) or warmer; then it leaves the fans at 100%, as the safer choice.
 
 - `arfan` (asrockrack): runs the fans given with `-f` (FAN4 and FAN5 by default) from the hottest ConnectX module and chip, and leaves the other fans to the BMC. Tested on a B650D4U-2L2T (BMC 9.05). `freebsd/asrockrack/README.md` tells how moving two fans fixed that box's card cooling.
 - `smfan` (supermicro-x10): puts the BMC in Full mode and runs both fan zones: the card zone (FANA, FANB) from the modules and the ConnectX and Chelsio chips, the CPU zone (FAN1-6) from the CPUs and the Chelsio chip. Tested on X10DRi and X10DRi-T boards (BMC 3.91). `freebsd/supermicro-x10/README.md` compares the BMC's fan modes for the cards.
@@ -32,3 +32,7 @@ The BMCs on these boards run the fans from the CPU and board sensors; they can't
 ## UPS power cap
 
 `powercap` (common) holds the CPU at its lowest speed while the UPS runs on battery, so a busy machine draws less and the battery lasts longer, and lets powerd run as usual when mains power is back. NUT's upsmon runs it from its notify script on the ONBATT and ONLINE events, through sudo: `usr/local/etc/nut/notify.sh.sample` is such a notify script, and `usr/local/etc/sudoers.d/nut-powercap.sample` the sudoers rule, which lets the nut user run powercap and nothing else, with no arguments. powercap reads the UPS status itself (upsc) and restarts powerd through its rc.d script, in min mode on battery and as rc.conf has it on mains. Its options go in `powercap_flags` in rc.conf, and `-h` lists them.
+
+## Power off when idle
+
+`idleoff` (common) powers a machine off once it has been idle for an hour: no login session used (typed in) for that hour, the 5-minute load average under 0.5, and no interface moving 10 Mbit/s or more in or out. A login left open but untouched, on a serial console or over ssh, doesn't keep it up, nor do commands run over ssh without a terminal. Five minutes before it powers off it warns everyone logged in, with wall(1), and tells them again if the machine gets busy and won't power off after all. It runs under daemon(8) from its rc.d script (`idleoff_enable`), logs to syslog, and its options (the hour, the load, the rate, the warning, and `-n` for a dry run) go in `idleoff_flags`, e.g. `idleoff_flags="-m 120 -w 10"`; `-h` lists them. `service idleoff stop` keeps a machine up until `service idleoff start` or the next boot, and each start counts the idle hour from zero.
