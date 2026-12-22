@@ -36,3 +36,7 @@ The BMCs on these boards run the fans from the CPU and board sensors; they can't
 ## Power off when idle
 
 `idleoff` (common) powers a machine off once it has been idle for an hour: no login session used (typed in) for that hour, the 5-minute load average under 0.5, and no interface moving 10 Mbit/s or more in or out. A login left open but untouched, on a serial console or over ssh, doesn't keep it up, nor do commands run over ssh without a terminal. Five minutes before it powers off it warns everyone logged in, with wall(1), and tells them again if the machine gets busy and won't power off after all. It runs under daemon(8) from its rc.d script (`idleoff_enable`), logs to syslog, and its options (the hour, the load, the rate, the warning, and `-n` for a dry run) go in `idleoff_flags`, e.g. `idleoff_flags="-m 120 -w 10"`; `-h` lists them. `service idleoff stop` keeps a machine up until `service idleoff start` or the next boot, and each start counts the idle hour from zero.
+
+## Console cables
+
+`doc/digi-console-cables.md` has the pinouts of two Digi cables for the RJ-45 serial ports of a Digi PortServer TS: 76000631, to a Cisco-style RJ-45 console port (switches), and 76000697, to a PC's DB-9 serial port; enough to make them yourself.
