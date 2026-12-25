@@ -158,6 +158,15 @@ while :; do
 	nap=$!
 	wait $nap
 	now=$(date +%s)
+	# If this check came long after the last one, or before it, the clock jumped
+	# (ntpd setting it after the board's clock was reset, say): the idle time and
+	# the traffic rate would both be wrong, so start over as at startup.
+	if [ $((now - then)) -lt 0 ] || [ $((now - then)) -gt $((interval * 2 + 60)) ]; then
+		say "the clock jumped $((now - then - interval)) s; starting over"
+		[ -n "$warned" ] && tell "won't power off yet: the clock jumped"
+		since=$now last=$(bytes) then=$now was=starting warned=
+		continue
+	fi
 	why=$(busy "$last" $((now - then)))
 	last=$(bytes) then=$now
 	if [ -n "$why" ]; then
