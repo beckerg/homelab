@@ -40,3 +40,7 @@ The BMCs on these boards run the fans from the CPU and board sensors; they can't
 ## Console cables
 
 `doc/digi-console-cables.md` has the pinouts of two Digi cables for the RJ-45 serial ports of a Digi PortServer TS: 76000631, to a Cisco-style RJ-45 console port (switches), and 76000697, to a PC's DB-9 serial port; enough to make them yourself.
+
+## Pinned tab rows in Firefox
+
+`doc/firefox-sidebery-pinned-rows.md` shows how to split the pinned tabs of the Sidebery extension into independent rows, so adding or removing a pinned tab moves only the tabs in its own row: a pinned placeholder tab as a row break, a short CSS rule in Sidebery's styles editor, and one hidden Sidebery setting; and how to hide Firefox's own tab bar, so Sidebery is the only tab list.
